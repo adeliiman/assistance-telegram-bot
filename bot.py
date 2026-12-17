@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
 from zoneinfo import ZoneInfo
 
@@ -27,6 +27,7 @@ from telegram.ext import (
 
 import config
 import db
+import jdatetime
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -914,6 +915,7 @@ ACT_PERM = {
     "bc": "broadcast", "bcy": "broadcast", "bcc": "broadcast",
     "rt": "rates", "rtn": "rates",
     "invy": "pay", "invt": "pay", "inva": "pay", "invc": "pay",
+    "d": "view", "dl": "view", "dp": "view",
 }  # fmt: skip
 STATE_PERM = {
     "a_search": "view", "a_edit": "edit", "a_note": "note", "a_paid": "pay", "a_user_paid": "pay", "a_rc_amount": "pay",
@@ -921,6 +923,7 @@ STATE_PERM = {
     "a_cap_set": "cap", "a_rate": "cap", "a_faq_add_q": "faq", "a_faq_add_a": "faq",
     "a_faq_edit": "faq", "a_restore": "backup", "a_restore_confirm": "backup",
     "a_bc": "broadcast", "a_bc_confirm": "broadcast",
+    "a_date": "view",
 }  # fmt: skip
 NO_ACCESS = "⛔ دسترسی شما برای این بخش کافی نیست."
 
@@ -956,6 +959,60 @@ def since_iso(days: int):
         return None
     start = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days - 1)
     return start.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def resolve_day(key: str) -> date:
+    today = datetime.now(TZ).date()
+    if key == "today":
+        return today
+    if key == "yesterday":
+        return today - timedelta(days=1)
+    return date.fromisoformat(key)
+
+
+def day_range(d: date):
+    """ابتدا و انتهای روز به وقت تهران، تبدیل‌شده به UTC برای کوئری."""
+    start = datetime.combine(d, dtime(0, 0), tzinfo=TZ)
+    end = datetime.combine(d + timedelta(days=1), dtime(0, 0), tzinfo=TZ)
+    f = lambda x: x.astimezone(timezone.utc).isoformat(timespec="seconds")
+    return f(start), f(end)
+
+
+def fmt_day(d: date) -> str:
+    return f"{jdatetime.date.fromgregorian(date=d):%Y/%m/%d} ({d.isoformat()})"
+
+
+def parse_user_date(raw: str):
+    """شمسی (مثل 1405/09/26) یا میلادی (2026-12-17)؛ اعداد فارسی هم قبول است."""
+    s = fa2en(raw).strip().replace("/", "-").replace(".", "-")
+    try:
+        y, m, d = (int(x) for x in s.split("-"))
+        if y < 1700:
+            return jdatetime.date(y, m, d).togregorian()
+        return date(y, m, d)
+    except ValueError:
+        return None
+
+
+def date_list_view(key: str, page: int):
+    day = resolve_day(key)
+    since, until = day_range(day)
+    rows, total = db.list_orders(None, PAGE, page * PAGE, since, until)
+    title = {"today": "امروز", "yesterday": "دیروز"}.get(key, "تاریخ")
+    head = f"📋 سفارش‌های {title} — {fmt_day(day)}\nتعداد: {total}"
+    if not total:
+        head += "\n\nسفارشی در این روز ثبت نشده است."
+    kb = [order_button(o) for o in rows]
+    nav = []
+    if page > 0:
+        nav.append(B("◀️ قبلی", callback_data=f"a:dl:{key}:{page - 1}"))
+    if (page + 1) * PAGE < total:
+        nav.append(B("بعدی ▶️", callback_data=f"a:dl:{key}:{page + 1}"))
+    if nav:
+        kb.append(nav)
+    kb.append([B("📅 تاریخ دیگر", callback_data="a:d")])
+    kb.append([B("⬅️ لیست سفارش‌ها", callback_data="a:l:top:0"), B("🏠 پنل", callback_data="a:home")])
+    return head, M(kb)
 
 
 def _put(ws, row, bold=False):
@@ -1098,6 +1155,7 @@ async def admin_cb(q, ctx, p):
         if nav:
             kb.append(nav)
         kb.append([B("همه", callback_data="a:l:all:0")])
+        kb.append([B("📅 فیلتر تاریخ", callback_data="a:d")])
         for key, label in config.STATUSES.items():
             kb.append([B(label, callback_data=f"a:l:{key}:0")])
         kb.append([B("🏠 پنل", callback_data="a:home")])
@@ -1231,6 +1289,32 @@ async def admin_cb(q, ctx, p):
         kb = [order_button(row) for row in orders[:30]]
         kb.append([B("⬅️ پرونده مالی", callback_data=f"a:usr:{user_id}")])
         await show(q, f"📋 سفارش‌های مشتری ({len(orders)})", M(kb))
+
+    elif act == "d":
+        ctx.user_data.pop("state", None)
+        kb = M(
+            [
+                [B("امروز", callback_data="a:dl:today:0"), B("دیروز", callback_data="a:dl:yesterday:0")],
+                [B("📆 تاریخ مشخص", callback_data="a:dp")],
+                [B("⬅️ لیست سفارش‌ها", callback_data="a:l:top:0")],
+            ]
+        )
+        await show(q, "📅 <b>فیلتر سفارش‌ها بر اساس تاریخ</b>\n\nیکی را انتخاب کنید:", kb)
+
+    elif act == "dl":  # a:dl:<today|yesterday|YYYY-MM-DD>:<page>
+        try:
+            text, kb = date_list_view(p[1], int(p[2]))
+        except ValueError:
+            return
+        await show(q, text, kb)
+
+    elif act == "dp":
+        ctx.user_data["state"] = ("a_date",)
+        await q.message.reply_text(
+            "تاریخ را بفرستید. شمسی مثل <code>1405/09/26</code> یا میلادی مثل <code>2026-12-17</code>:",
+            parse_mode="HTML",
+            reply_markup=ReplyKeyboardMarkup([[BTN_CANCEL]], resize_keyboard=True),
+        )
 
     elif act == "o":
         o = db.get_order(int(p[1]))
@@ -1719,6 +1803,15 @@ async def admin_text(update, ctx, raw, st):
             return await msg.reply_text("موردی پیدا نشد.", reply_markup=main_kb(uid))
         await msg.reply_text("نتایج:", reply_markup=main_kb(uid))
         await msg.reply_text(f"{len(rows)} مورد", reply_markup=M([order_button(o) for o in rows]))
+
+    elif kind == "a_date":
+        d = parse_user_date(raw)
+        if not d:
+            return await msg.reply_text("تاریخ معتبر نیست. نمونه: 1405/09/26 یا 2026-12-17")
+        ctx.user_data.clear()
+        text, kb = date_list_view(d.isoformat(), 0)
+        await msg.reply_text("✅", reply_markup=main_kb(uid))
+        await msg.reply_text(text, reply_markup=kb)
 
     elif kind == "a_edit":
         _, oid, key = st

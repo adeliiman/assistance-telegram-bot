@@ -387,8 +387,19 @@ def get_order_by_code(code):
         return c.execute("SELECT * FROM orders WHERE code=?", (code,)).fetchone()
 
 
-def list_orders(status=None, limit=8, offset=0):
-    where, args = ("WHERE status=?", [status]) if status else ("", [])
+def list_orders(status=None, limit=8, offset=0, since=None, until=None):
+    """since/until: رشته‌ی ISO به وقت UTC؛ بازه‌ی [since, until)."""
+    conds, args = [], []
+    if status:
+        conds.append("status=?")
+        args.append(status)
+    if since:
+        conds.append("created_at>=?")
+        args.append(since)
+    if until:
+        conds.append("created_at<?")
+        args.append(until)
+    where = ("WHERE " + " AND ".join(conds)) if conds else ""
     with conn() as c:
         total = c.execute(f"SELECT COUNT(*) FROM orders {where}", args).fetchone()[0]
         rows = c.execute(
