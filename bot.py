@@ -440,6 +440,12 @@ def my_orders_view(uid, page):
     return "\n".join(lines), M(kb)
 
 
+def cust_order_kb(o):
+    if o["status"] == "new":
+        return M([[B("❌ لغو سفارش", callback_data=f"mc:{o['id']}")]])
+    return None
+
+
 async def send_fin(msg, uid):
     """وضعیت مالی مشتری: فقط صورتحساب‌های پرداخت‌نشده‌ای که مدیر فرستاده؛ زیر هر کدام دکمه‌ی ارسال رسید."""
     invs = db.list_unpaid_invoices(uid)
@@ -2091,10 +2097,52 @@ async def on_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         o = db.get_order(int(d[3:]))
         # مشتری فقط سفارش خودش را می‌بیند
         if o and o["user_id"] == uid:
+            kb = [[B("🔁 ثبت دوباره‌ی این سفارش", callback_data=f"pf:re:{o['id']}")]]
+            ck = cust_order_kb(o)
+            if ck is not None:
+                kb.append(ck.inline_keyboard[0])
             await q.message.reply_text(
                 render_order(o),
                 parse_mode="HTML",
-                reply_markup=M([[B("🔁 ثبت دوباره‌ی این سفارش", callback_data=f"pf:re:{o['id']}")]]),
+                reply_markup=M(kb),
+            )
+        return
+
+    if d.startswith("mc:"):
+        o = db.get_order(int(d[3:]))
+        if not o or o["user_id"] != uid or o["status"] != "new":
+            return await q.message.reply_text(
+                "این سفارش قابل لغو نیست. برای پیگیری با پشتیبانی تماس بگیرید."
+            )
+        kb = M(
+            [
+                [
+                    B("✅ بله، لغو شود", callback_data=f"mcy:{o['id']}"),
+                    B("خیر", callback_data=f"mcn:{o['id']}"),
+                ]
+            ]
+        )
+        return await q.message.reply_text(f"سفارش {o['code']} لغو شود؟", reply_markup=kb)
+
+    if d.startswith("mcn:"):
+        return await q.edit_message_text("انصراف داده شد؛ سفارش شما سر جایش است.")
+
+    if d.startswith("mcy:"):
+        oid = int(d[4:])
+        o = db.get_order(oid)
+        if o and o["user_id"] == uid and db.cancel_by_customer(oid, uid):
+            await q.edit_message_text(f"✅ سفارش {o['code']} لغو شد.")
+            kb = M([[B("مشاهده", callback_data=f"a:o:{oid}")]])
+            for aid in staff_ids("status"):
+                try:
+                    await ctx.bot.send_message(
+                        aid, f"🚫 مشتری سفارش {o['code']} را لغو کرد.", reply_markup=kb
+                    )
+                except TelegramError:
+                    log.exception("notify cancel to %s failed", aid)
+        else:
+            await q.edit_message_text(
+                "این سفارش دیگر قابل لغو نیست (احتمالاً در حال پردازش است)."
             )
         return
 

@@ -408,6 +408,19 @@ def list_orders(status=None, limit=8, offset=0, since=None, until=None):
     return rows, total
 
 
+def cancel_by_customer(order_id, user_id) -> bool:
+    """فقط سفارش خود مشتری و فقط در وضعیت 'new'."""
+    with conn() as c:
+        cur = c.execute(
+            "UPDATE orders SET status='canceled', updated_at=?"
+            " WHERE id=? AND user_id=? AND status='new'",
+            (now(), order_id, user_id),
+        )
+        if cur.rowcount:
+            _log(c, order_id, user_id, "status", "canceled (by customer)")
+        return bool(cur.rowcount)
+
+
 def list_user_orders(user_id, limit=8, offset=0):
     """سفارش‌های یک مشتری (جدیدترین اول) و تعداد کل."""
     with conn() as c:
